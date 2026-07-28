@@ -27,11 +27,11 @@ example.com;OK;OK;1.2.3.4,1.2.3.5;4.5.6.7,4.5.6.8
 
 Pass `-p`/`--pretty` for a human-readable report instead, with one DNS server's outcome per line:
 
-    bacon-rumors.xyz
-      google               188.114.97.0,188.114.96.0
-      cloudflare           188.114.96.0,188.114.97.0
-      quad9                OK
-      cloudflare_security  OK
+    isitblocked.org
+      google               74.208.236.124
+      cloudflare           74.208.236.124
+      quad9                BLOCKED (NXDOMAIN)
+      cloudflare_security  OK  74.208.236.124
 
 ## Requirements
 
