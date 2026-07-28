@@ -51,7 +51,7 @@ STATUS_QUERY_FAILED = -1  # our own marker for a failed HTTP request
 session = httpx.Client(http2=True)
 
 
-def signal_handler(signum, frame):
+def signal_handler(_signum, _frame):
     """Handle interrupt signal"""
     print("\nInterrupted by user. Exiting gracefully...", file=sys.stderr)
     sys.exit(130)
@@ -158,8 +158,11 @@ def check_doh(fqdn: str, provider: str, timeout: float) -> Dict:
         )
         response.raise_for_status()
         return response.json()
-    except Exception as e:
-        logging.error(f"DoH error with {provider} for {fqdn}: {str(e)}")
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # Deliberately broad: network errors, HTTP errors and malformed
+        # wire-format responses must all degrade to STATUS_QUERY_FAILED
+        # rather than crash the whole run.
+        logging.error("DoH error with %s for %s: %s", provider, fqdn, e)
         return {'Status': STATUS_QUERY_FAILED, 'Error': str(e)}
 
 
@@ -182,7 +185,7 @@ def is_blocked(response: Dict, provider: str) -> bool:
     if provider == 'quad9':
         # Quad9 answers NXDOMAIN for blocked domains
         return response.get('Status') == RCODE_NXDOMAIN
-    elif provider == 'cloudflare_security':
+    if provider == 'cloudflare_security':
         # Cloudflare Security answers 0.0.0.0 for blocked domains
         answers = response.get('Answer', [])
         return any(answer.get('data') == '0.0.0.0' for answer in answers)
@@ -218,7 +221,7 @@ def domain_exists(fqdn: str, timeout: float) -> Tuple[bool, str, str]:
     )
 
     if not exists:
-        logging.info(f"Domain {fqdn} does not exist (confirmed by both Google and Cloudflare)")
+        logging.info("Domain %s does not exist (confirmed by both Google and Cloudflare)", fqdn)
 
     return exists, google_ips, cf_ips
 
@@ -226,7 +229,7 @@ def domain_exists(fqdn: str, timeout: float) -> Tuple[bool, str, str]:
 def read_domains(path: str) -> List[str]:
     """Read domains from file, skipping blank lines and # comments"""
     try:
-        with open(path, 'r') as f:
+        with open(path, 'r', encoding='utf-8') as f:
             return [line.strip() for line in f
                     if line.strip() and not line.strip().startswith('#')]
     except OSError as e:
@@ -235,6 +238,7 @@ def read_domains(path: str) -> List[str]:
 
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
+    """Parse command-line arguments"""
     parser = argparse.ArgumentParser(
         description='Test whether domains are blocked by DNS firewall services '
                     '(Quad9 and Cloudflare Security) using DNS-over-HTTPS.',
@@ -285,16 +289,8 @@ def format_security_result(response: Dict, status: str) -> str:
     return f'OK  {ips}'
 
 
-def print_pretty(fqdn: str, google_ips: str, cf_ips: str,
-                  quad9_result: Dict, quad9_status: str,
-                  cf_security_result: Dict, cf_status: str, out: TextIO) -> None:
+def print_pretty(fqdn: str, rows: List[Tuple[str, str]], out: TextIO) -> None:
     """Print a human-readable, one-server-per-line report for a single domain"""
-    rows = [
-        ('google', google_ips),
-        ('cloudflare', cf_ips),
-        ('quad9', format_security_result(quad9_result, quad9_status)),
-        ('cloudflare_security', format_security_result(cf_security_result, cf_status)),
-    ]
     label_width = max(len(label) for label, _ in rows)
     print(fqdn, file=out)
     for label, value in rows:
@@ -303,12 +299,51 @@ def print_pretty(fqdn: str, google_ips: str, cf_ips: str,
 
 
 def print_pretty_nonexistent(fqdn: str, out: TextIO) -> None:
+    """Print the pretty-mode report for a domain that doesn't resolve"""
     print(fqdn, file=out)
     print("  does not resolve", file=out)
     print(file=out)
 
 
-def run_checks(fqdns: List[str], timeout: float, out: TextIO, pretty: bool = False) -> Dict[str, int]:
+def check_and_report(fqdn: str, timeout: float, out: TextIO, pretty: bool) -> Dict[str, bool]:
+    """Check a single domain, print its result, and return its block flags"""
+    exists, google_ips, cf_ips = domain_exists(fqdn, timeout)
+    if not exists:
+        if pretty:
+            print_pretty_nonexistent(fqdn, out)
+        return {'exists': False, 'quad9_blocked': False, 'cloudflare_blocked': False}
+
+    quad9_result = check_doh(fqdn, 'quad9', timeout)
+    cf_security_result = check_doh(fqdn, 'cloudflare_security', timeout)
+
+    logging.info("Quad9 response for %s: %s", fqdn, json.dumps(quad9_result))
+    logging.info("Cloudflare Security response for %s: %s",
+                 fqdn, json.dumps(cf_security_result))
+
+    quad9_status = result_label(quad9_result, 'quad9')
+    cf_status = result_label(cf_security_result, 'cloudflare_security')
+
+    if pretty:
+        rows = [
+            ('google', google_ips),
+            ('cloudflare', cf_ips),
+            ('quad9', format_security_result(quad9_result, quad9_status)),
+            ('cloudflare_security', format_security_result(cf_security_result, cf_status)),
+        ]
+        print_pretty(fqdn, rows, out)
+    else:
+        print(f"{fqdn};{quad9_status};{cf_status};{google_ips};{cf_ips}", file=out)
+    out.flush()
+
+    return {
+        'exists': True,
+        'quad9_blocked': is_blocked(quad9_result, 'quad9'),
+        'cloudflare_blocked': is_blocked(cf_security_result, 'cloudflare_security'),
+    }
+
+
+def run_checks(fqdns: List[str], timeout: float, out: TextIO,
+                pretty: bool = False) -> Dict[str, int]:
     """Check all domains, write results to `out`, return summary counters"""
     stats = {'checked': 0, 'nonexistent': 0, 'quad9_blocked': 0, 'cloudflare_blocked': 0}
 
@@ -316,43 +351,19 @@ def run_checks(fqdns: List[str], timeout: float, out: TextIO, pretty: bool = Fal
         print(CSV_HEADER, file=out)
 
     for fqdn in fqdns:
-        # First check if domain exists and get IPs
-        exists, google_ips, cf_ips = domain_exists(fqdn, timeout)
-        if not exists:
+        result = check_and_report(fqdn, timeout, out, pretty)
+        if not result['exists']:
             stats['nonexistent'] += 1
-            if pretty:
-                print_pretty_nonexistent(fqdn, out)
             continue
-
-        # Check with security DNS providers
-        quad9_result = check_doh(fqdn, 'quad9', timeout)
-        cf_security_result = check_doh(fqdn, 'cloudflare_security', timeout)
-
-        quad9_blocked = is_blocked(quad9_result, 'quad9')
-        cf_blocked = is_blocked(cf_security_result, 'cloudflare_security')
-
-        # Log full responses
-        logging.info(f"Quad9 response for {fqdn}: {json.dumps(quad9_result)}")
-        logging.info(f"Cloudflare Security response for {fqdn}: {json.dumps(cf_security_result)}")
-
-        # Output result
-        quad9_status = result_label(quad9_result, 'quad9')
-        cf_status = result_label(cf_security_result, 'cloudflare_security')
-        if pretty:
-            print_pretty(fqdn, google_ips, cf_ips, quad9_result, quad9_status,
-                         cf_security_result, cf_status, out)
-        else:
-            print(f"{fqdn};{quad9_status};{cf_status};{google_ips};{cf_ips}", file=out)
-        out.flush()
-
         stats['checked'] += 1
-        stats['quad9_blocked'] += quad9_blocked
-        stats['cloudflare_blocked'] += cf_blocked
+        stats['quad9_blocked'] += result['quad9_blocked']
+        stats['cloudflare_blocked'] += result['cloudflare_blocked']
 
     return stats
 
 
 def main():
+    """Entry point: parse arguments, run checks, print the summary"""
     signal.signal(signal.SIGINT, signal_handler)
     args = parse_args(sys.argv[1:])
 
@@ -372,7 +383,7 @@ def main():
 
     try:
         if args.output:
-            with open(args.output, 'w') as out:
+            with open(args.output, 'w', encoding='utf-8') as out:
                 stats = run_checks(fqdns, args.timeout, out, args.pretty)
         else:
             stats = run_checks(fqdns, args.timeout, sys.stdout, args.pretty)
@@ -386,7 +397,9 @@ def main():
     except OSError as e:
         print(f"Error: cannot write output file '{args.output}': {e.strerror}", file=sys.stderr)
         sys.exit(1)
-    except Exception as e:
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        # Top-level catch-all so the CLI reports a clean message and exit
+        # code instead of a raw traceback for any unexpected error.
         print(f"An error occurred: {str(e)}", file=sys.stderr)
         sys.exit(1)
     finally:
