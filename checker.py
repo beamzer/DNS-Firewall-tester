@@ -16,14 +16,16 @@ History:
 """
 
 import argparse
+import base64
 import json
 import logging
 import signal
+import struct
 import sys
 from datetime import datetime
 from typing import Dict, List, TextIO, Tuple
 
-import requests
+import httpx
 
 __version__ = '1.1.0'
 
@@ -31,7 +33,10 @@ __version__ = '1.1.0'
 DOH_ENDPOINTS = {
     'google': 'https://dns.google/resolve',
     'cloudflare': 'https://cloudflare-dns.com/dns-query',
-    'quad9': 'https://dns.quad9.net:5053/dns-query',
+    # Quad9's JSON API only listens on port 5053, which many firewalls block
+    # outbound. This is the standard RFC 8484 wire-format endpoint on port
+    # 443 instead, which Quad9 requires to be spoken over HTTP/2.
+    'quad9': 'https://dns.quad9.net/dns-query',
     'cloudflare_security': 'https://security.cloudflare-dns.com/dns-query'
 }
 
@@ -43,7 +48,7 @@ RCODE_SERVFAIL = 2
 RCODE_NXDOMAIN = 3
 STATUS_QUERY_FAILED = -1  # our own marker for a failed HTTP request
 
-session = requests.Session()
+session = httpx.Client(http2=True)
 
 
 def signal_handler(signum, frame):
@@ -74,21 +79,81 @@ def cleanup():
     logging.shutdown()
 
 
-def check_doh(fqdn: str, provider: str, timeout: float) -> Dict:
-    """Perform DoH query and return full response"""
-    headers = {
-        'accept': 'application/dns-json'
-    }
-    params = {
-        'name': fqdn,
-        'type': 'A'
-    }
+def build_dns_query(fqdn: str) -> bytes:
+    """Build a minimal RFC 1035 wire-format DNS query for an A record"""
+    header = struct.pack('!HHHHHH', 0, 0x0100, 1, 0, 0, 0)  # ID=0, RD=1, QDCOUNT=1
+    qname = b''.join(
+        struct.pack('B', len(label)) + label.encode('ascii')
+        for label in fqdn.strip('.').split('.')
+    ) + b'\x00'
+    question = qname + struct.pack('!HH', 1, 1)  # QTYPE=A, QCLASS=IN
+    return header + question
 
+
+def _read_dns_name(data: bytes, offset: int) -> Tuple[str, int]:
+    """Read a (possibly compressed) DNS name; return (name, offset after it)"""
+    labels = []
+    end_offset = None
+    while True:
+        length = data[offset]
+        if length == 0:
+            offset += 1
+            break
+        if length & 0xC0 == 0xC0:  # compression pointer
+            if end_offset is None:
+                end_offset = offset + 2
+            offset = ((length & 0x3F) << 8) | data[offset + 1]
+            continue
+        offset += 1
+        labels.append(data[offset:offset + length].decode('ascii', errors='replace'))
+        offset += length
+    return '.'.join(labels), (end_offset if end_offset is not None else offset)
+
+
+def parse_dns_wire_response(data: bytes) -> Dict:
+    """Parse an RFC 1035 wire-format DNS response into the DoH JSON response shape"""
+    flags = struct.unpack('!H', data[2:4])[0]
+    rcode = flags & 0x000F
+    qdcount, ancount = struct.unpack('!HH', data[4:8])
+
+    offset = 12
+    for _ in range(qdcount):
+        _, offset = _read_dns_name(data, offset)
+        offset += 4  # QTYPE + QCLASS
+
+    answers = []
+    for _ in range(ancount):
+        _, offset = _read_dns_name(data, offset)
+        rtype, _, ttl, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
+        offset += 10
+        rdata = data[offset:offset + rdlength]
+        if rtype == 1 and len(rdata) == 4:  # A record
+            answers.append({'type': rtype, 'TTL': ttl, 'data': '.'.join(str(b) for b in rdata)})
+        offset += rdlength
+
+    return {'Status': rcode, 'Answer': answers}
+
+
+def check_doh(fqdn: str, provider: str, timeout: float) -> Dict:
+    """Perform DoH query and return full response, normalized to the DoH JSON shape"""
     try:
+        if provider == 'quad9':
+            # Quad9's DoH endpoint only speaks RFC 8484 wire-format over HTTP/2,
+            # not the JSON GET API the other providers support.
+            encoded = base64.urlsafe_b64encode(build_dns_query(fqdn)).rstrip(b'=').decode('ascii')
+            response = session.get(
+                DOH_ENDPOINTS[provider],
+                headers={'accept': 'application/dns-message'},
+                params={'dns': encoded},
+                timeout=timeout
+            )
+            response.raise_for_status()
+            return parse_dns_wire_response(response.content)
+
         response = session.get(
             DOH_ENDPOINTS[provider],
-            headers=headers,
-            params=params,
+            headers={'accept': 'application/dns-json'},
+            params={'name': fqdn, 'type': 'A'},
             timeout=timeout
         )
         response.raise_for_status()
@@ -100,6 +165,9 @@ def check_doh(fqdn: str, provider: str, timeout: float) -> Dict:
 
 def get_ip_addresses(response: Dict) -> str:
     """Extract IP addresses from DNS response"""
+    if response.get('Status') == STATUS_QUERY_FAILED:
+        return 'ERROR'
+
     if 'Answer' not in response:
         return 'NO_ANSWER'
 
@@ -119,6 +187,18 @@ def is_blocked(response: Dict, provider: str) -> bool:
         answers = response.get('Answer', [])
         return any(answer.get('data') == '0.0.0.0' for answer in answers)
     return False
+
+
+def result_label(response: Dict, provider: str) -> str:
+    """Return 'OK' / 'BLOCKED' / 'ERROR' for a security-provider response.
+
+    A failed query (timeout, network error, ...) must not be reported as
+    'OK' -- that would silently claim a domain is not blocked when we
+    simply couldn't determine that either way.
+    """
+    if response.get('Status') == STATUS_QUERY_FAILED:
+        return 'ERROR'
+    return 'BLOCKED' if is_blocked(response, provider) else 'OK'
 
 
 def domain_exists(fqdn: str, timeout: float) -> Tuple[bool, str, str]:
@@ -173,6 +253,8 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
                              '(may be given multiple times)')
     parser.add_argument('-o', '--output', metavar='FILE',
                         help='write CSV results to FILE instead of stdout')
+    parser.add_argument('-p', '--pretty', action='store_true',
+                        help='print a human-readable report per domain instead of CSV')
     parser.add_argument('-l', '--log-file', metavar='FILE',
                         help='log file (default: dns_checks_<timestamp>.log)')
     parser.add_argument('--no-log', action='store_true',
@@ -186,17 +268,60 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def run_checks(fqdns: List[str], timeout: float, out: TextIO) -> Dict[str, int]:
-    """Check all domains, write CSV to `out`, return summary counters"""
+def format_security_result(response: Dict, status: str) -> str:
+    """Format a quad9/cloudflare_security result for pretty display.
+
+    Shows the actual IPs returned instead of a bare 'OK', so it's possible
+    to see, e.g., that a domain resolves to real addresses through a
+    security resolver that isn't blocking it -- not just take 'OK' on faith.
+    """
+    if status == 'ERROR':
+        return 'ERROR'
+    ips = get_ip_addresses(response)
+    if status == 'BLOCKED':
+        if ips in ('NO_ANSWER', 'NO_A_RECORDS'):
+            ips = 'NXDOMAIN'
+        return f'BLOCKED ({ips})'
+    return f'OK  {ips}'
+
+
+def print_pretty(fqdn: str, google_ips: str, cf_ips: str,
+                  quad9_result: Dict, quad9_status: str,
+                  cf_security_result: Dict, cf_status: str, out: TextIO) -> None:
+    """Print a human-readable, one-server-per-line report for a single domain"""
+    rows = [
+        ('google', google_ips),
+        ('cloudflare', cf_ips),
+        ('quad9', format_security_result(quad9_result, quad9_status)),
+        ('cloudflare_security', format_security_result(cf_security_result, cf_status)),
+    ]
+    label_width = max(len(label) for label, _ in rows)
+    print(fqdn, file=out)
+    for label, value in rows:
+        print(f"  {label:<{label_width}}  {value}", file=out)
+    print(file=out)
+
+
+def print_pretty_nonexistent(fqdn: str, out: TextIO) -> None:
+    print(fqdn, file=out)
+    print("  does not resolve", file=out)
+    print(file=out)
+
+
+def run_checks(fqdns: List[str], timeout: float, out: TextIO, pretty: bool = False) -> Dict[str, int]:
+    """Check all domains, write results to `out`, return summary counters"""
     stats = {'checked': 0, 'nonexistent': 0, 'quad9_blocked': 0, 'cloudflare_blocked': 0}
 
-    print(CSV_HEADER, file=out)
+    if not pretty:
+        print(CSV_HEADER, file=out)
 
     for fqdn in fqdns:
         # First check if domain exists and get IPs
         exists, google_ips, cf_ips = domain_exists(fqdn, timeout)
         if not exists:
             stats['nonexistent'] += 1
+            if pretty:
+                print_pretty_nonexistent(fqdn, out)
             continue
 
         # Check with security DNS providers
@@ -211,9 +336,13 @@ def run_checks(fqdns: List[str], timeout: float, out: TextIO) -> Dict[str, int]:
         logging.info(f"Cloudflare Security response for {fqdn}: {json.dumps(cf_security_result)}")
 
         # Output result
-        quad9_status = 'BLOCKED' if quad9_blocked else 'OK'
-        cf_status = 'BLOCKED' if cf_blocked else 'OK'
-        print(f"{fqdn};{quad9_status};{cf_status};{google_ips};{cf_ips}", file=out)
+        quad9_status = result_label(quad9_result, 'quad9')
+        cf_status = result_label(cf_security_result, 'cloudflare_security')
+        if pretty:
+            print_pretty(fqdn, google_ips, cf_ips, quad9_result, quad9_status,
+                         cf_security_result, cf_status, out)
+        else:
+            print(f"{fqdn};{quad9_status};{cf_status};{google_ips};{cf_ips}", file=out)
         out.flush()
 
         stats['checked'] += 1
@@ -244,9 +373,9 @@ def main():
     try:
         if args.output:
             with open(args.output, 'w') as out:
-                stats = run_checks(fqdns, args.timeout, out)
+                stats = run_checks(fqdns, args.timeout, out, args.pretty)
         else:
-            stats = run_checks(fqdns, args.timeout, sys.stdout)
+            stats = run_checks(fqdns, args.timeout, sys.stdout, args.pretty)
 
         summary = (f"Checked {stats['checked']} domain(s): "
                    f"{stats['quad9_blocked']} blocked by Quad9, "

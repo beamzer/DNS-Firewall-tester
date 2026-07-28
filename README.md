@@ -25,15 +25,24 @@ example.com;OK;OK;1.2.3.4,1.2.3.5;4.5.6.7,4.5.6.8
 - **google_ips** – Comma-separated list of IPs returned from Google (if used).
 - **cloudflare_ips** – Comma-separated list of IPs returned from Cloudflare (if used).
 
+Pass `-p`/`--pretty` for a human-readable report instead, with one DNS server's outcome per line:
+
+    bacon-rumors.xyz
+      google               188.114.97.0,188.114.96.0
+      cloudflare           188.114.96.0,188.114.97.0
+      quad9                OK
+      cloudflare_security  OK
+
 ## Requirements
 
-- Python 3.6 or higher
+- Python 3.7 or higher
 - Required Python packages:
-  - `requests` for making HTTP requests to DoH endpoints.
+  - `httpx` for making HTTP requests to DoH endpoints (Quad9's endpoint requires HTTP/2).
+  - `h2` so httpx can speak HTTP/2.
 
 Install the dependencies using pip:
 
-  pip install requests
+  pip install httpx h2
 
 ## Usage
 
@@ -54,13 +63,14 @@ Install the dependencies using pip:
 
 ### Command line options
 
-    usage: checker.py [-h] [-f FILE] [-d FQDN] [-o FILE] [-l FILE] [--no-log]
+    usage: checker.py [-h] [-f FILE] [-d FQDN] [-o FILE] [-p] [-l FILE] [--no-log]
                       [-t SEC] [-v] [-V]
 
     -f, --file FILE      file with one domain per line (default: fqdns.txt)
     -d, --domain FQDN    check this domain instead of reading a file
                          (may be given multiple times)
     -o, --output FILE    write CSV results to FILE instead of stdout
+    -p, --pretty         print a human-readable report per domain instead of CSV
     -l, --log-file FILE  log file (default: dns_checks_<timestamp>.log)
     --no-log             do not write a log file
     -t, --timeout SEC    timeout per DoH query in seconds (default: 5.0)
@@ -73,6 +83,7 @@ Examples:
     python checker.py -f domains.txt -o out.csv
     python checker.py -d example.com -d malware.testcategory.com -v
     python checker.py --no-log --timeout 10
+    python checker.py -d example.com --pretty  # human-readable, one server per line
 
 3. **Configure or customize DoH endpoints**
 
