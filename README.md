@@ -39,23 +39,44 @@ Install the dependencies using pip:
 
 1. **Prepare the fqdns.txt file**
 
-   Create a file named `fqdns.txt` in the project directory. Add one fully qualified domain name per line. For example:
+   Create a file named `fqdns.txt` in the project directory (or any file passed with `-f`). Add one fully qualified domain name per line. Blank lines and lines starting with `#` are ignored. For example:
 
+       # domains to test
        example.com
        example.org
        google.com
 
-2. **Configure or customize DoH endpoints**
+2. **Run the Script**
 
-   The script is pre-configured to use specific DoH endpoints for Quad9, Cloudflare, Google, etc. You can edit the script to add or modify endpoints as needed.
+       python checker.py
 
-3. **Run the Script**
+   The script reads the domains from `fqdns.txt`, prints CSV results to stdout and writes a detailed log to `dns_checks_<timestamp>.log`. A summary line is printed to stderr when done.
 
-   Execute the script from the command line:
+### Command line options
 
-       python dns_firewall_checker.py
+    usage: checker.py [-h] [-f FILE] [-d FQDN] [-o FILE] [-l FILE] [--no-log]
+                      [-t SEC] [-v] [-V]
 
-   The script will read the domains from `fqdns.txt` and output CSV format results (either to the terminal or as a file, depending on your modifications).
+    -f, --file FILE      file with one domain per line (default: fqdns.txt)
+    -d, --domain FQDN    check this domain instead of reading a file
+                         (may be given multiple times)
+    -o, --output FILE    write CSV results to FILE instead of stdout
+    -l, --log-file FILE  log file (default: dns_checks_<timestamp>.log)
+    --no-log             do not write a log file
+    -t, --timeout SEC    timeout per DoH query in seconds (default: 5.0)
+    -v, --verbose        also print log messages to stderr
+    -V, --version        show program's version number and exit
+
+Examples:
+
+    python checker.py                          # check domains from fqdns.txt
+    python checker.py -f domains.txt -o out.csv
+    python checker.py -d example.com -d malware.testcategory.com -v
+    python checker.py --no-log --timeout 10
+
+3. **Configure or customize DoH endpoints**
+
+   The script is pre-configured to use specific DoH endpoints for Quad9, Cloudflare, Google, etc. You can edit the `DOH_ENDPOINTS` dictionary in the script to add or modify endpoints as needed.
 
 ## How It Works
 
