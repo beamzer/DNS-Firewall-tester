@@ -2,9 +2,7 @@
 """Build a fqdns.txt for checker.py from ThreatFox ioc_type "url" entries.
 
 Uses the ThreatFox API (https://threatfox.abuse.ch/api/), which needs an
-Auth-Key. The key is read from the environment variable ABUSE.CH_KEY
-(ABUSE_CH_KEY is accepted as a fallback, since most shells cannot export
-a name containing a dot).
+Auth-Key. The key is read from the environment variable ABUSE_CH_KEY.
 
 The API only returns IOCs from the last 1-7 days.
 """
@@ -19,15 +17,12 @@ from urllib.parse import urlsplit
 import httpx
 
 API_URL = 'https://threatfox-api.abuse.ch/api/v1/'
-KEY_ENV_VARS = ('ABUSE.CH_KEY', 'ABUSE_CH_KEY')
+KEY_ENV_VAR = 'ABUSE_CH_KEY'
 
 
 def get_auth_key() -> Optional[str]:
     """Return the abuse.ch Auth-Key from the environment, if set"""
-    for name in KEY_ENV_VARS:
-        if os.environ.get(name):
-            return os.environ[name]
-    return None
+    return os.environ.get(KEY_ENV_VAR) or None
 
 
 def fetch_iocs(auth_key: str, days: int, timeout: float) -> List[dict]:
@@ -91,7 +86,7 @@ def main() -> None:
     args = parse_args(sys.argv[1:])
     auth_key = get_auth_key()
     if not auth_key:
-        print(f"Error: set the abuse.ch Auth-Key in ${KEY_ENV_VARS[0]}", file=sys.stderr)
+        print(f"Error: set the abuse.ch Auth-Key in ${KEY_ENV_VAR}", file=sys.stderr)
         sys.exit(1)
 
     try:

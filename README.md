@@ -59,6 +59,15 @@ Install the dependencies using pip:
        example.org
        google.com
 
+   **Optional: generate it from ThreatFox.** `threatfox_fqdns.py` builds `fqdns.txt` from the `ioc_type: url` entries of the [ThreatFox API](https://threatfox.abuse.ch/api/), so you can test against fresh malware URLs. It needs a free abuse.ch Auth-Key in the environment variable `ABUSE_CH_KEY`:
+
+       export ABUSE_CH_KEY=your-key
+       python threatfox_fqdns.py                 # IOCs of the last day, writes fqdns.txt
+       python threatfox_fqdns.py -d 7 -n 200     # last 7 days, at most 200 FQDNs
+       python threatfox_fqdns.py -o urls.txt     # write to another file
+
+   The hostname is taken from each URL, lowercased and de-duplicated. URLs that use a bare IP address are skipped. The API only returns IOCs from the last 7 days, so `-d` accepts 1-7.
+
 2. **Run the Script**
 
        python checker.py
