@@ -16,6 +16,7 @@ History:
 """
 
 import argparse
+import contextlib
 import base64
 import json
 import logging
@@ -24,6 +25,7 @@ import socket
 import ssl
 import struct
 import sys
+from collections import Counter
 from datetime import datetime
 from typing import Dict, List, TextIO, Tuple
 
@@ -313,8 +315,16 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
                         help='write CSV results to FILE instead of stdout')
     parser.add_argument('-p', '--pretty', action='store_true',
                         help='print a human-readable report per domain instead of CSV')
-    parser.add_argument('-l', '--log-file', metavar='FILE',
-                        help='log file (default: dns_checks_<timestamp>.log)')
+    parser.add_argument('-s', '--stats', action='store_true',
+                        help='print statistics per resolver to stderr when done')
+    parser.add_argument('-q', '--quiet', action='store_true',
+                        help='do not print the individual results to stdout '
+                             '(-o and -l files are still written)')
+    parser.add_argument('-l', '--results-log', action='store_true',
+                        help='also write the individual results to '
+                             'log-<YYYYmmdd_HHMMSS>.txt')
+    parser.add_argument('--log-file', metavar='FILE',
+                        help='debug log file (default: dns_checks_<timestamp>.log)')
     parser.add_argument('--no-log', action='store_true',
                         help='do not write a log file')
     parser.add_argument('-t', '--timeout', type=float, default=5.0, metavar='SEC',
@@ -361,6 +371,37 @@ def print_pretty_nonexistent(fqdn: str, out: TextIO) -> None:
     print(file=out)
 
 
+class Tee:
+    """File-like object that writes to several streams (none = discard)"""
+
+    def __init__(self, *streams: TextIO):
+        self.streams = streams
+
+    def write(self, text: str) -> int:
+        """Write to every stream"""
+        for stream in self.streams:
+            stream.write(text)
+        return len(text)
+
+    def flush(self) -> None:
+        """Flush every stream"""
+        for stream in self.streams:
+            stream.flush()
+
+
+def alert_surf_mismatch(fqdn: str, results: Dict[str, Tuple[Dict, str]]) -> bool:
+    """Alert on stderr if surf-1 and surf-2 disagree; return True if they do"""
+    (resp1, label1), (resp2, label2) = results['surf-1'], results['surf-2']
+    if label1 == label2:
+        return False
+    message = (f"ALERT: surf-1 and surf-2 differ for {fqdn}: "
+               f"surf-1={format_security_result(resp1, label1)}; "
+               f"surf-2={format_security_result(resp2, label2)}")
+    print(message, file=sys.stderr)
+    logging.warning(message)
+    return True
+
+
 def query_security_resolvers(fqdn: str, timeout: float) -> Dict[str, Tuple[Dict, str]]:
     """Query every security resolver; return {name: (response, label)} in output order"""
     responses = {name: check_dot(fqdn, name, timeout) for name in DOT_SERVERS}
@@ -372,14 +413,13 @@ def query_security_resolvers(fqdn: str, timeout: float) -> Dict[str, Tuple[Dict,
             for name, response in responses.items()}
 
 
-def check_and_report(fqdn: str, timeout: float, out: TextIO, pretty: bool) -> Dict[str, bool]:
+def check_and_report(fqdn: str, timeout: float, out: TextIO, pretty: bool) -> Dict:
     """Check a single domain, print its result, and return its block flags"""
     exists, google_ips, cf_ips = domain_exists(fqdn, timeout)
     if not exists:
         if pretty:
             print_pretty_nonexistent(fqdn, out)
-        return {'exists': False, 'surf_blocked': False,
-                'quad9_blocked': False, 'cloudflare_blocked': False}
+        return {'exists': False}
 
     results = query_security_resolvers(fqdn, timeout)
 
@@ -397,6 +437,8 @@ def check_and_report(fqdn: str, timeout: float, out: TextIO, pretty: bool) -> Di
 
     return {
         'exists': True,
+        'labels': {name: label for name, (_, label) in results.items()},
+        'surf_mismatch': alert_surf_mismatch(fqdn, results),
         'surf_blocked': all(is_blocked(results[name][0], name) for name in DOT_SERVERS),
         'quad9_blocked': is_blocked(results['quad9'][0], 'quad9'),
         'cloudflare_blocked': is_blocked(results['cloudflare_security'][0],
@@ -405,10 +447,11 @@ def check_and_report(fqdn: str, timeout: float, out: TextIO, pretty: bool) -> Di
 
 
 def run_checks(fqdns: List[str], timeout: float, out: TextIO,
-                pretty: bool = False) -> Dict[str, int]:
+                pretty: bool = False) -> Dict:
     """Check all domains, write results to `out`, return summary counters"""
     stats = {'checked': 0, 'nonexistent': 0, 'surf_blocked': 0,
-             'quad9_blocked': 0, 'cloudflare_blocked': 0}
+             'quad9_blocked': 0, 'cloudflare_blocked': 0, 'surf_mismatch': 0,
+             'labels': {}}
 
     if not pretty:
         print(CSV_HEADER, file=out)
@@ -419,11 +462,32 @@ def run_checks(fqdns: List[str], timeout: float, out: TextIO,
             stats['nonexistent'] += 1
             continue
         stats['checked'] += 1
+        stats['surf_mismatch'] += result['surf_mismatch']
+        for name, label in result['labels'].items():
+            stats['labels'].setdefault(name, Counter())[label] += 1
         stats['surf_blocked'] += result['surf_blocked']
         stats['quad9_blocked'] += result['quad9_blocked']
         stats['cloudflare_blocked'] += result['cloudflare_blocked']
 
     return stats
+
+
+def format_stats(stats: Dict) -> str:
+    """Format the statistics report printed by -s"""
+    lines = [f"Domains in list:      {stats['checked'] + stats['nonexistent']}",
+             f"Did not resolve:      {stats['nonexistent']}",
+             f"Checked:              {stats['checked']}",
+             f"surf-1/surf-2 differ: {stats['surf_mismatch']}",
+             f"Blocked by SURF (both): {stats['surf_blocked']}",
+             "",
+             f"{'resolver':<20}{'OK':>6}{'BLOCKED':>9}{'ERROR':>7}{'blocked %':>11}"]
+    for name in (*DOT_SERVERS, 'quad9', 'cloudflare_security'):
+        counts = stats['labels'].get(name, Counter())
+        total = sum(counts.values())
+        pct = f"{100 * counts['BLOCKED'] / total:.1f}" if total else '-'
+        lines.append(f"{name:<20}{counts['OK']:>6}{counts['BLOCKED']:>9}"
+                     f"{counts['ERROR']:>7}{pct:>11}")
+    return '\n'.join(lines)
 
 
 def main():
@@ -446,11 +510,20 @@ def main():
         sys.exit(1)
 
     try:
-        if args.output:
-            with open(args.output, 'w', encoding='utf-8') as out:
-                stats = run_checks(fqdns, args.timeout, out, args.pretty)
-        else:
-            stats = run_checks(fqdns, args.timeout, sys.stdout, args.pretty)
+        with contextlib.ExitStack() as stack:
+            sinks: List[TextIO] = []
+            if args.output:
+                sinks.append(stack.enter_context(open(args.output, 'w', encoding='utf-8')))
+            elif not args.quiet:
+                sinks.append(sys.stdout)
+            if args.results_log:
+                results_name = f"log-{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+                sinks.append(stack.enter_context(open(results_name, 'w', encoding='utf-8')))
+                print(f"Writing results to {results_name}", file=sys.stderr)
+            stats = run_checks(fqdns, args.timeout, Tee(*sinks), args.pretty)
+
+        if args.stats:
+            print(format_stats(stats), file=sys.stderr)
 
         summary = (f"Checked {stats['checked']} domain(s): "
                    f"{stats['surf_blocked']} blocked by SURF, "

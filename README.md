@@ -75,8 +75,11 @@ Install the dependencies using pip:
                          (may be given multiple times)
     -o, --output FILE    write CSV results to FILE instead of stdout
     -p, --pretty         print a human-readable report per domain instead of CSV
-    -l, --log-file FILE  log file (default: dns_checks_<timestamp>.log)
     --no-log             do not write a log file
+    -s, --stats          print statistics per resolver to stderr when done
+    -q, --quiet          do not print individual results to stdout
+    -l, --results-log    also write results to log-<datetime>.txt
+    --log-file FILE      debug log file (default: dns_checks_<timestamp>.log)
     -t, --timeout SEC    timeout per DoH query in seconds (default: 5.0)
     -v, --verbose        also print log messages to stderr
     -V, --version        show program's version number and exit

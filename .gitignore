@@ -24,3 +24,4 @@ dns_checks_*.log
 
 # Claude Code local settings
 .claude/settings.local.json
+log-*.txt
