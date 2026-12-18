@@ -20,6 +20,8 @@ import base64
 import json
 import logging
 import signal
+import socket
+import ssl
 import struct
 import sys
 from datetime import datetime
@@ -40,7 +42,18 @@ DOH_ENDPOINTS = {
     'cloudflare_security': 'https://security.cloudflare-dns.com/dns-query'
 }
 
-CSV_HEADER = 'query;quad9;cloudflare_security;google_ips;cloudflare_ips'
+# SURF DNS Firewall resolvers: DNS-over-TLS (port 853) only, no DoH.
+# ns0-filtered.tilburg1.surf.net / ns0-filtered.amsterdam1.surf.net
+DOT_SERVERS = {
+    'surf-1': ('192.87.36.37', 'ns0-filtered.tilburg1.surf.net'),
+    'surf-2': ('192.87.106.107', 'ns0-filtered.amsterdam1.surf.net'),
+}
+DOT_PORT = 853
+# SURF blocks via an RPZ that CNAMEs the query to a landing page here
+SURF_RPZ_SUFFIX = 'rpz.surfdomeinen.nl'
+
+CSV_HEADER = ('query;surf-1;surf-2;quad9;cloudflare_security;'
+              'google_ips;cloudflare_ips')
 
 # DNS RCODEs (per RFC 1035) used in DoH JSON 'Status' fields
 RCODE_NOERROR = 0
@@ -127,11 +140,47 @@ def parse_dns_wire_response(data: bytes) -> Dict:
         rtype, _, ttl, rdlength = struct.unpack('!HHIH', data[offset:offset + 10])
         offset += 10
         rdata = data[offset:offset + rdlength]
-        if rtype == 1 and len(rdata) == 4:  # A record
+        if rtype == 5:  # CNAME
+            target, _ = _read_dns_name(data, offset)
+            answers.append({'type': rtype, 'TTL': ttl, 'data': target})
+        elif rtype == 1 and len(rdata) == 4:  # A record
             answers.append({'type': rtype, 'TTL': ttl, 'data': '.'.join(str(b) for b in rdata)})
         offset += rdlength
 
     return {'Status': rcode, 'Answer': answers}
+
+
+def _recv_exact(sock: socket.socket, count: int) -> bytes:
+    """Read exactly `count` bytes from a socket"""
+    buf = b''
+    while len(buf) < count:
+        chunk = sock.recv(count - len(buf))
+        if not chunk:
+            raise ConnectionError('connection closed by server')
+        buf += chunk
+    return buf
+
+
+def check_dot(fqdn: str, provider: str, timeout: float) -> Dict:
+    """Perform a DNS-over-TLS query (RFC 7858), normalized to the DoH JSON shape"""
+    address, hostname = DOT_SERVERS[provider]  # hostname kept for reference/SNI
+    try:
+        query = build_dns_query(fqdn)
+        # SURF's DoT certificate is issued by a private CA ("SURF Filtered DNS
+        # Server CA") for resolver-filtered.surfnet.nl, so it cannot be verified
+        # against public roots. We only query two fixed, known IPs to see
+        # whether a domain is filtered, so verification is skipped.
+        context = ssl.create_default_context()
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        with socket.create_connection((address, DOT_PORT), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=hostname) as tls:
+                tls.sendall(struct.pack('!H', len(query)) + query)
+                length = struct.unpack('!H', _recv_exact(tls, 2))[0]
+                return parse_dns_wire_response(_recv_exact(tls, length))
+    except Exception as e:  # pylint: disable=broad-exception-caught
+        logging.error("DoT error with %s for %s: %s", provider, fqdn, e)
+        return {'Status': STATUS_QUERY_FAILED, 'Error': str(e)}
 
 
 def check_doh(fqdn: str, provider: str, timeout: float) -> Dict:
@@ -185,6 +234,11 @@ def is_blocked(response: Dict, provider: str) -> bool:
     if provider == 'quad9':
         # Quad9 answers NXDOMAIN for blocked domains
         return response.get('Status') == RCODE_NXDOMAIN
+    if provider.startswith('surf'):
+        # SURF answers with a CNAME into its RPZ landing-page domain
+        return any(answer.get('type') == 5 and
+                   answer.get('data', '').lower().rstrip('.').endswith(SURF_RPZ_SUFFIX)
+                   for answer in response.get('Answer', []))
     if provider == 'cloudflare_security':
         # Cloudflare Security answers 0.0.0.0 for blocked domains
         answers = response.get('Answer', [])
@@ -241,7 +295,7 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
     """Parse command-line arguments"""
     parser = argparse.ArgumentParser(
         description='Test whether domains are blocked by DNS firewall services '
-                    '(Quad9 and Cloudflare Security) using DNS-over-HTTPS.',
+                    '(SURF, Quad9 and Cloudflare Security) using DNS-over-TLS/HTTPS.',
         epilog='examples:\n'
                '  %(prog)s                          check domains from fqdns.txt\n'
                '  %(prog)s -f domains.txt -o out.csv\n'
@@ -282,6 +336,8 @@ def format_security_result(response: Dict, status: str) -> str:
     if status == 'ERROR':
         return 'ERROR'
     ips = get_ip_addresses(response)
+    if status == 'BLOCKED' and any(a.get('type') == 5 for a in response.get('Answer', [])):
+        ips = 'RPZ landing page ' + ips
     if status == 'BLOCKED':
         if ips in ('NO_ANSWER', 'NO_A_RECORDS'):
             ips = 'NXDOMAIN'
@@ -305,47 +361,54 @@ def print_pretty_nonexistent(fqdn: str, out: TextIO) -> None:
     print(file=out)
 
 
+def query_security_resolvers(fqdn: str, timeout: float) -> Dict[str, Tuple[Dict, str]]:
+    """Query every security resolver; return {name: (response, label)} in output order"""
+    responses = {name: check_dot(fqdn, name, timeout) for name in DOT_SERVERS}
+    responses['quad9'] = check_doh(fqdn, 'quad9', timeout)
+    responses['cloudflare_security'] = check_doh(fqdn, 'cloudflare_security', timeout)
+    for name, response in responses.items():
+        logging.info("%s response for %s: %s", name, fqdn, json.dumps(response))
+    return {name: (response, result_label(response, name))
+            for name, response in responses.items()}
+
+
 def check_and_report(fqdn: str, timeout: float, out: TextIO, pretty: bool) -> Dict[str, bool]:
     """Check a single domain, print its result, and return its block flags"""
     exists, google_ips, cf_ips = domain_exists(fqdn, timeout)
     if not exists:
         if pretty:
             print_pretty_nonexistent(fqdn, out)
-        return {'exists': False, 'quad9_blocked': False, 'cloudflare_blocked': False}
+        return {'exists': False, 'surf_blocked': False,
+                'quad9_blocked': False, 'cloudflare_blocked': False}
 
-    quad9_result = check_doh(fqdn, 'quad9', timeout)
-    cf_security_result = check_doh(fqdn, 'cloudflare_security', timeout)
-
-    logging.info("Quad9 response for %s: %s", fqdn, json.dumps(quad9_result))
-    logging.info("Cloudflare Security response for %s: %s",
-                 fqdn, json.dumps(cf_security_result))
-
-    quad9_status = result_label(quad9_result, 'quad9')
-    cf_status = result_label(cf_security_result, 'cloudflare_security')
+    results = query_security_resolvers(fqdn, timeout)
 
     if pretty:
-        rows = [
-            ('google', google_ips),
-            ('cloudflare', cf_ips),
-            ('quad9', format_security_result(quad9_result, quad9_status)),
-            ('cloudflare_security', format_security_result(cf_security_result, cf_status)),
-        ]
+        rows = [(name, format_security_result(*results[name])) for name in DOT_SERVERS]
+        rows += [('google', google_ips), ('cloudflare', cf_ips)]
+        rows += [(name, format_security_result(*results[name]))
+                 for name in ('quad9', 'cloudflare_security')]
         print_pretty(fqdn, rows, out)
     else:
-        print(f"{fqdn};{quad9_status};{cf_status};{google_ips};{cf_ips}", file=out)
+        labels = [results[name][1] for name in
+                  (*DOT_SERVERS, 'quad9', 'cloudflare_security')]
+        print(';'.join([fqdn, *labels, google_ips, cf_ips]), file=out)
     out.flush()
 
     return {
         'exists': True,
-        'quad9_blocked': is_blocked(quad9_result, 'quad9'),
-        'cloudflare_blocked': is_blocked(cf_security_result, 'cloudflare_security'),
+        'surf_blocked': all(is_blocked(results[name][0], name) for name in DOT_SERVERS),
+        'quad9_blocked': is_blocked(results['quad9'][0], 'quad9'),
+        'cloudflare_blocked': is_blocked(results['cloudflare_security'][0],
+                                         'cloudflare_security'),
     }
 
 
 def run_checks(fqdns: List[str], timeout: float, out: TextIO,
                 pretty: bool = False) -> Dict[str, int]:
     """Check all domains, write results to `out`, return summary counters"""
-    stats = {'checked': 0, 'nonexistent': 0, 'quad9_blocked': 0, 'cloudflare_blocked': 0}
+    stats = {'checked': 0, 'nonexistent': 0, 'surf_blocked': 0,
+             'quad9_blocked': 0, 'cloudflare_blocked': 0}
 
     if not pretty:
         print(CSV_HEADER, file=out)
@@ -356,6 +419,7 @@ def run_checks(fqdns: List[str], timeout: float, out: TextIO,
             stats['nonexistent'] += 1
             continue
         stats['checked'] += 1
+        stats['surf_blocked'] += result['surf_blocked']
         stats['quad9_blocked'] += result['quad9_blocked']
         stats['cloudflare_blocked'] += result['cloudflare_blocked']
 
@@ -389,6 +453,7 @@ def main():
             stats = run_checks(fqdns, args.timeout, sys.stdout, args.pretty)
 
         summary = (f"Checked {stats['checked']} domain(s): "
+                   f"{stats['surf_blocked']} blocked by SURF, "
                    f"{stats['quad9_blocked']} blocked by Quad9, "
                    f"{stats['cloudflare_blocked']} blocked by Cloudflare Security, "
                    f"{stats['nonexistent']} did not resolve")
